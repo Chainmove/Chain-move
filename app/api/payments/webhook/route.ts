@@ -49,7 +49,13 @@ export async function POST(request: Request) {
     return NextResponse.json({ message: "Invalid signature." }, { status: 401 })
   }
 
-  const event = JSON.parse(body)
+  let event: Record<string, unknown>
+  try {
+    event = JSON.parse(body)
+  } catch {
+    return NextResponse.json({ message: "Malformed JSON payload." }, { status: 400 })
+  }
+
   const eventName = event.event as string
   const supportedEvents = [
     "charge.success",
@@ -93,7 +99,60 @@ export async function POST(request: Request) {
 
   try {
 
-    const charge = event.data
+    // --- Durable webhook inbox: persist before processing (issue #89) ---
+    const charge = (event.data ?? {}) as Record<string, unknown>
+    const providerEventId =
+      typeof (charge as any).reference === "string"
+        ? (charge as any).reference
+        : `${eventName}:${Date.now()}`
+    const payloadHash = hashPayload(body)
+    const correlationId = crypto.randomUUID()
+
+    let inboxEvent = await WebhookInboxEvent.findOne({
+      provider: "paystack",
+      providerEventId,
+      payloadHash,
+    })
+
+    if (inboxEvent && inboxEvent.status === "completed") {
+      // Exact duplicate of an already-processed delivery — safe to ack
+      return NextResponse.json({ status: "already_processed", correlationId: inboxEvent.correlationId }, { status: 200 })
+    }
+
+    if (!inboxEvent) {
+      // Check for conflicting payload (same reference, different hash)
+      const conflict = await WebhookInboxEvent.findOne({
+        provider: "paystack",
+        providerEventId,
+        payloadHash: { $ne: payloadHash },
+      })
+      if (conflict) {
+        // Quarantine: move conflict to dead_letter and continue to store new event for inspection
+        await WebhookInboxEvent.updateOne(
+          { _id: conflict._id },
+          { $set: { status: "dead_letter", lastError: "Conflicting payload received for the same reference." } },
+        )
+      }
+
+      inboxEvent = await WebhookInboxEvent.create({
+        provider: "paystack",
+        providerEventId,
+        eventType: eventName,
+        payloadHash,
+        rawPayload: event,
+        status: "processing",
+        correlationId,
+        receivedAt: new Date(),
+      })
+    } else {
+      // Retry of a previously failed event
+      inboxEvent.status = "processing"
+      inboxEvent.attempts += 1
+      await inboxEvent.save()
+    }
+    // --- End inbox persist ---
+
+    const charge = (event.data ?? {}) as Record<string, any>
     const reference = charge.reference as string
     if (!reference) {
       return NextResponse.json({ message: "Missing transaction reference." }, { status: 400 })
