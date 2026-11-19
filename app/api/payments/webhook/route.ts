@@ -7,6 +7,12 @@ import { confirmDriverPayment, createAndConfirmDriverTransferPayment } from "@/l
 import { getInvestorVirtualAccountByAccountNumber } from "@/lib/services/paystack-investor-dva.service"
 import { getDriverVirtualAccountByAccountNumber } from "@/lib/services/paystack-dva.service"
 import { processGatewayCharge } from "@/lib/services/paystack-processing.service"
+import {
+  claimForProcessing,
+  ingestWebhook,
+  markCompleted,
+  markFailed,
+} from "@/lib/services/webhook-inbox.service"
 
 function resolvePaymentType(metadata: Record<string, unknown>) {
   const rawType = typeof metadata.paymentType === "string" ? metadata.paymentType.toLowerCase() : "wallet_funding"
@@ -58,8 +64,34 @@ export async function POST(request: Request) {
     return NextResponse.json({ status: "ignored" }, { status: 200 })
   }
 
+  await dbConnect()
+
+  // ── Durable inbox: persist before any domain work ──────────────────────
+  const providerEventId: string = event.data?.id ?? event.data?.reference ?? body.slice(0, 64)
+  const { event: inboxEvent, duplicate, conflicting } = await ingestWebhook(
+    "paystack",
+    String(providerEventId),
+    eventName,
+    body,
+    event as Record<string, unknown>,
+  )
+
+  if (conflicting) {
+    console.error("PAYSTACK_WEBHOOK_CONFLICT", { providerEventId, correlationId: inboxEvent.correlationId })
+    return NextResponse.json({ status: "quarantined" }, { status: 200 })
+  }
+  if (duplicate && inboxEvent.status === "completed") {
+    return NextResponse.json({ status: "duplicate", alreadyProcessed: true }, { status: 200 })
+  }
+
+  const inboxId = String(inboxEvent._id)
+  const claimed = await claimForProcessing(inboxId)
+  if (!claimed) {
+    // Another worker is handling this event right now
+    return NextResponse.json({ status: "accepted" }, { status: 200 })
+  }
+
   try {
-    await dbConnect()
 
     const charge = event.data
     const reference = charge.reference as string
@@ -67,130 +99,101 @@ export async function POST(request: Request) {
       return NextResponse.json({ message: "Missing transaction reference." }, { status: 400 })
     }
 
-    if (isDedicatedVirtualAccountCharge(charge)) {
-      const amountNgn = Number(charge.amount) / 100
-      const email = charge.customer?.email as string | undefined
-      const receiverAccountNumber = resolveReceiverAccountNumber(charge)
-      if (!receiverAccountNumber) {
-        return NextResponse.json({ message: "Missing dedicated account number on webhook payload." }, { status: 400 })
-      }
+    const domainResult = await processDomain(event, charge, reference)
+    await markCompleted(inboxId)
+    return NextResponse.json({ status: "success", ...domainResult }, { status: 200 })
+  } catch (error) {
+    console.error("PAYSTACK_WEBHOOK_ERROR", { error, correlationId: inboxEvent.correlationId })
+    await markFailed(inboxId, error instanceof Error ? error : new Error(String(error)))
+    return NextResponse.json({ message: "Error processing webhook." }, { status: 500 })
+  }
+}
 
-      const virtualAccount = await getDriverVirtualAccountByAccountNumber(receiverAccountNumber)
-      if (!Number.isFinite(amountNgn) || amountNgn <= 0) {
-        return NextResponse.json({ message: "Invalid payment amount." }, { status: 400 })
-      }
+async function processDomain(
+  event: Record<string, unknown>,
+  charge: Record<string, unknown>,
+  reference: string,
+): Promise<Record<string, unknown>> {
+  if (isDedicatedVirtualAccountCharge(charge)) {
+    const amountNgn = Number(charge.amount) / 100
+    const email = (charge as { customer?: { email?: string } }).customer?.email
+    const receiverAccountNumber = resolveReceiverAccountNumber(charge)
+    if (!receiverAccountNumber) throw new Error("Missing dedicated account number on webhook payload.")
+    if (!Number.isFinite(amountNgn) || amountNgn <= 0) throw new Error("Invalid payment amount.")
 
-      const authorization = charge.authorization || {}
-      if (virtualAccount) {
-        const settlementResult = await createAndConfirmDriverTransferPayment({
-          contractId: virtualAccount.contractId,
-          driverUserId: virtualAccount.driverUserId,
-          amountNgn,
-          payerEmail: email,
-          paystackRef: reference,
-          channel: typeof authorization.channel === "string" ? authorization.channel : null,
-          metadata: {
-            ...(charge.metadata || {}),
-            source: "driver_repayment_dedicated_account",
-            receiverBankAccountNumber: receiverAccountNumber,
-            receiverBank: authorization.receiver_bank || null,
-            senderBank: authorization.sender_bank || null,
-            senderBankAccountNumber: authorization.sender_bank_account_number || null,
-            senderName: authorization.sender_name || null,
-          },
-        })
-
-        return NextResponse.json(
-          {
-            status: "success",
-            type: "driver_repayment",
-            alreadyProcessed: settlementResult.alreadyProcessed,
-          },
-          { status: 200 },
-        )
-      }
-
-      const investorVirtualAccount = await getInvestorVirtualAccountByAccountNumber(receiverAccountNumber)
-      if (!investorVirtualAccount) {
-        return NextResponse.json(
-          {
-            status: "ignored",
-            reason: "No local dedicated virtual account matched the receiver account number.",
-          },
-          { status: 200 },
-        )
-      }
-
-      const settlementResult = await processGatewayCharge({
-        reference,
-        paymentType: "wallet_funding",
+    const authorization = (charge.authorization as Record<string, unknown>) || {}
+    const virtualAccount = await getDriverVirtualAccountByAccountNumber(receiverAccountNumber)
+    if (virtualAccount) {
+      const result = await createAndConfirmDriverTransferPayment({
+        contractId: virtualAccount.contractId,
+        driverUserId: virtualAccount.driverUserId,
         amountNgn,
+        payerEmail: email,
+        paystackRef: reference,
+        channel: typeof authorization.channel === "string" ? authorization.channel : null,
         metadata: {
-          ...(charge.metadata || {}),
-          paymentType: "wallet_funding",
-          userId: investorVirtualAccount.investorUserId,
-          source: "investor_wallet_dedicated_account",
-          investorVirtualAccountId: investorVirtualAccount.id,
+          ...((charge.metadata as object) || {}),
+          source: "driver_repayment_dedicated_account",
           receiverBankAccountNumber: receiverAccountNumber,
           receiverBank: authorization.receiver_bank || null,
           senderBank: authorization.sender_bank || null,
           senderBankAccountNumber: authorization.sender_bank_account_number || null,
           senderName: authorization.sender_name || null,
         },
-        email,
-        fallbackUserId: investorVirtualAccount.investorUserId,
-        channel: typeof authorization.channel === "string" ? authorization.channel : null,
-        processedVia: "webhook",
       })
-
-      return NextResponse.json(
-        {
-          status: "success",
-          type: settlementResult.type,
-          alreadyProcessed: settlementResult.alreadyProcessed,
-        },
-        { status: 200 },
-      )
+      return { type: "driver_repayment", alreadyProcessed: result.alreadyProcessed }
     }
 
-    const metadata = charge.metadata || {}
-    const paymentType = resolvePaymentType(metadata)
-    const amountNgn = Number(charge.amount) / 100
-    const email = charge.customer?.email as string | undefined
+    const investorVirtualAccount = await getInvestorVirtualAccountByAccountNumber(receiverAccountNumber)
+    if (!investorVirtualAccount) return { status: "ignored", reason: "No matching dedicated virtual account." }
 
-    if (!Number.isFinite(amountNgn) || amountNgn <= 0) {
-      return NextResponse.json({ message: "Invalid payment amount." }, { status: 400 })
-    }
-
-    if (paymentType === "driver_repayment") {
-      await confirmDriverPayment(reference, {
-        verifiedAmountNgn: amountNgn,
-        channel: typeof charge.channel === "string" ? charge.channel : null,
-        metadata,
-      })
-      return NextResponse.json({ message: "Driver repayment processed." }, { status: 200 })
-    }
-
-    const settlementResult = await processGatewayCharge({
+    const result = await processGatewayCharge({
       reference,
-      paymentType: paymentType === "down_payment" ? "down_payment" : "wallet_funding",
+      paymentType: "wallet_funding",
       amountNgn,
-      metadata,
+      metadata: {
+        ...((charge.metadata as object) || {}),
+        paymentType: "wallet_funding",
+        userId: investorVirtualAccount.investorUserId,
+        source: "investor_wallet_dedicated_account",
+        investorVirtualAccountId: investorVirtualAccount.id,
+        receiverBankAccountNumber: receiverAccountNumber,
+        receiverBank: authorization.receiver_bank || null,
+        senderBank: authorization.sender_bank || null,
+        senderBankAccountNumber: authorization.sender_bank_account_number || null,
+        senderName: authorization.sender_name || null,
+      },
       email,
-      channel: typeof charge.channel === "string" ? charge.channel : null,
+      fallbackUserId: investorVirtualAccount.investorUserId,
+      channel: typeof authorization.channel === "string" ? authorization.channel : null,
       processedVia: "webhook",
     })
-
-    return NextResponse.json(
-      {
-        status: "success",
-        alreadyProcessed: settlementResult.alreadyProcessed,
-        type: settlementResult.type,
-      },
-      { status: 200 },
-    )
-  } catch (error) {
-    console.error("PAYSTACK_WEBHOOK_ERROR", error)
-    return NextResponse.json({ message: "Error processing webhook." }, { status: 500 })
+    return { type: result.type, alreadyProcessed: result.alreadyProcessed }
   }
+
+  const metadata = (charge.metadata as Record<string, unknown>) || {}
+  const paymentType = resolvePaymentType(metadata)
+  const amountNgn = Number(charge.amount) / 100
+  const email = (charge as { customer?: { email?: string } }).customer?.email
+  if (!Number.isFinite(amountNgn) || amountNgn <= 0) throw new Error("Invalid payment amount.")
+
+  if (paymentType === "driver_repayment") {
+    await confirmDriverPayment(reference, {
+      verifiedAmountNgn: amountNgn,
+      channel: typeof charge.channel === "string" ? charge.channel : null,
+      metadata,
+    })
+    return { type: "driver_repayment" }
+  }
+
+  const result = await processGatewayCharge({
+    reference,
+    paymentType: paymentType === "down_payment" ? "down_payment" : "wallet_funding",
+    amountNgn,
+    metadata,
+    email,
+    channel: typeof charge.channel === "string" ? charge.channel : null,
+    processedVia: "webhook",
+  })
+  return { type: result.type, alreadyProcessed: result.alreadyProcessed }
 }
